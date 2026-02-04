@@ -9,7 +9,10 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import paramiko
 
-PING_DESTINATION_ADDRESS = "8.8.8.8"
+PING_TARGETS: Dict[str, str] = {
+    "internet": "8.8.8.8",
+    "mikrotik": "10.35.0.1",
+}
 DEFAULT_PING_DURATION_SECONDS = 600
 DEFAULT_PING_INTERVAL_SECONDS = 1
 DEFAULT_SSH_TIMEOUT_SECONDS = 8
@@ -306,6 +309,7 @@ def _write_results_excel(results: List[Dict[str, Any]], output_path: str) -> Non
         "note",
         "ap_name",
         "ap_ip",
+        "target_kind",
         "destination_address",
         "interval_seconds",
         "duration_seconds",
@@ -336,38 +340,46 @@ def _write_results_excel(results: List[Dict[str, Any]], output_path: str) -> Non
     # Summary sheet
     ws2 = wb.create_sheet("summary")
     ws2["A1"] = "total_aps"
-    ws2["B1"] = len(results)
+    ws2["B1"] = len({(r.get("ap_name"), r.get("ap_ip")) for r in results})
+    ws2["A2"] = "total_checks"
+    ws2["B2"] = len(results)
     ok = [r for r in results if not r.get("error")]
-    ws2["A2"] = "successful"
-    ws2["B2"] = len(ok)
-    ws2["A3"] = "failed"
-    ws2["B3"] = len(results) - len(ok)
+    ws2["A3"] = "successful"
+    ws2["B3"] = len(ok)
+    ws2["A4"] = "failed"
+    ws2["B4"] = len(results) - len(ok)
 
     wb.save(output_path)
 
 
-def ping_ap(ap_name: str, ap_ip: str, args: argparse.Namespace, results: List[Dict[str, Any]]) -> None:
-    started_at = dt.datetime.now(dt.timezone.utc).astimezone()
-    row: Dict[str, Any] = {
-        "timestamp": started_at.strftime("%Y-%m-%d %H:%M:%S%z"),
-        "elapsed_seconds": None,
-        "effective_interval_seconds": None,
-        "note": None,
-        "ap_name": ap_name,
-        "ap_ip": ap_ip,
-        "destination_address": args.ping_destination_address,
-        "interval_seconds": args.interval_seconds,
-        "duration_seconds": args.duration_seconds,
-        "sent": None,
-        "received": None,
-        "loss_percent": None,
-        "avg_rtt_ms": None,
-        "used_command": None,
-        "exit_status": None,
-        "error": None,
-        "output_snippet": None,
-    }
+def _build_ping_targets(args: argparse.Namespace) -> List[Tuple[str, str]]:
+    # Optional override to ping a single destination.
+    if getattr(args, "ping_destination_address", None):
+        return [("custom", args.ping_destination_address)]
 
+    # Default: ping all targets in PING_TARGETS (in insertion order).
+    if not PING_TARGETS:
+        raise ValueError("PING_TARGETS is empty; add at least one target")
+
+    targets: List[Tuple[str, str]] = []
+    for key, value in PING_TARGETS.items():
+        if not value or not str(value).strip():
+            raise ValueError(f"PING_TARGETS[{key!r}] is empty")
+        targets.append((str(key), str(value).strip()))
+
+    return targets
+
+
+def ping_target(
+    ap_name: str,
+    ap_ip: str,
+    args: argparse.Namespace,
+    target_kind: str,
+    destination: str,
+    scheduled_start_monotonic: Optional[float],
+    results: List[Dict[str, Any]],
+) -> None:
+    ssh: Optional[paramiko.SSHClient] = None
     try:
         ssh = paramiko.SSHClient()
         ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
@@ -382,11 +394,38 @@ def ping_ap(ap_name: str, ap_ip: str, args: argparse.Namespace, results: List[Di
         )
         if args.debug:
             with lock:
-                print(f"{ap_name:35} DEBUG connected")
+                print(f"{ap_name:35} DEBUG connected ({target_kind} -> {destination})")
+
+        if scheduled_start_monotonic is not None:
+            delay = scheduled_start_monotonic - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+
+        started_at = dt.datetime.now(dt.timezone.utc).astimezone()
+        row: Dict[str, Any] = {
+            "timestamp": started_at.strftime("%Y-%m-%d %H:%M:%S%z"),
+            "elapsed_seconds": None,
+            "effective_interval_seconds": None,
+            "note": None,
+            "ap_name": ap_name,
+            "ap_ip": ap_ip,
+            "target_kind": target_kind,
+            "destination_address": destination,
+            "interval_seconds": args.interval_seconds,
+            "duration_seconds": args.duration_seconds,
+            "sent": None,
+            "received": None,
+            "loss_percent": None,
+            "avg_rtt_ms": None,
+            "used_command": None,
+            "exit_status": None,
+            "error": None,
+            "output_snippet": None,
+        }
 
         output, used_cmd, exit_status = _exec_remote_ping(
             ssh,
-            args.ping_destination_address,
+            destination,
             interval_seconds=args.interval_seconds,
             duration_seconds=args.duration_seconds,
             count=args.count,
@@ -394,7 +433,6 @@ def ping_ap(ap_name: str, ap_ip: str, args: argparse.Namespace, results: List[Di
             debug=args.debug,
             progress_interval_seconds=args.progress_interval_seconds,
         )
-        ssh.close()
 
         ended_at = dt.datetime.now(dt.timezone.utc).astimezone()
         row["elapsed_seconds"] = round((ended_at - started_at).total_seconds(), 3)
@@ -413,10 +451,8 @@ def ping_ap(ap_name: str, ap_ip: str, args: argparse.Namespace, results: List[Di
             eff = float(row["elapsed_seconds"]) / float(sent)
             row["effective_interval_seconds"] = round(eff, 6)
 
-            # If the remote clamps the interval (common on BusyBox / non-privileged ping), explain it.
             if args.duration_seconds is not None and args.interval_seconds is not None:
                 requested = float(args.interval_seconds)
-                # Only warn when user is asking for sub-second intervals.
                 if requested < 1.0 and eff > (requested * 1.5):
                     note = (
                         f"Remote ping did not honor requested interval={requested}s; "
@@ -439,27 +475,53 @@ def ping_ap(ap_name: str, ap_ip: str, args: argparse.Namespace, results: List[Di
         )
 
         with lock:
+            prefix = f"{ap_name:35} {target_kind:10} {destination:15}"
             if ping_error:
-                print(f"{ap_name:35} FAIL ({ping_error})")
+                print(f"{prefix} FAIL ({ping_error})")
             else:
                 print(
-                    f"{ap_name:35} sent={sent if sent is not None else 'N/A'} "
+                    f"{prefix} sent={sent if sent is not None else 'N/A'} "
                     f"recv={recv if recv is not None else 'N/A'} "
                     f"loss={loss if loss is not None else 'N/A'}% "
                     f"avg={avg if avg is not None else 'N/A'}ms"
                 )
                 if args.debug and note:
-                    print(f"{ap_name:35} NOTE {note}")
+                    print(f"{prefix} NOTE {note}")
+
+        with lock:
+            results.append(row)
 
     except Exception as e:
-        ended_at = dt.datetime.now(dt.timezone.utc).astimezone()
-        row["elapsed_seconds"] = round((ended_at - started_at).total_seconds(), 3)
-        row["error"] = str(e)
+        started_at = dt.datetime.now(dt.timezone.utc).astimezone()
+        row: Dict[str, Any] = {
+            "timestamp": started_at.strftime("%Y-%m-%d %H:%M:%S%z"),
+            "elapsed_seconds": 0.0,
+            "effective_interval_seconds": None,
+            "note": None,
+            "ap_name": ap_name,
+            "ap_ip": ap_ip,
+            "target_kind": target_kind,
+            "destination_address": destination,
+            "interval_seconds": args.interval_seconds,
+            "duration_seconds": args.duration_seconds,
+            "sent": None,
+            "received": None,
+            "loss_percent": None,
+            "avg_rtt_ms": None,
+            "used_command": None,
+            "exit_status": None,
+            "error": str(e),
+            "output_snippet": None,
+        }
         with lock:
-            print(f"{ap_name:35} ERROR {e}")
-
-    with lock:
-        results.append(row)
+            results.append(row)
+            print(f"{ap_name:35} {target_kind:10} {destination:15} ERROR {e}")
+    finally:
+        try:
+            if ssh is not None:
+                ssh.close()
+        except Exception:
+            pass
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
@@ -467,10 +529,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--destination",
         "--ping-destination-address",
-        "--mikrotik-ip",
         dest="ping_destination_address",
-        default=PING_DESTINATION_ADDRESS,
-        help="Destination address to ping from each AP (alias: --mikrotik-ip)",
+        default=None,
+        help="Optional: ping only a single destination from each AP (otherwise pings both internet + MikroTik).",
     )
     p.add_argument("--duration-seconds", type=float, default=DEFAULT_PING_DURATION_SECONDS)
     p.add_argument("--interval-seconds", type=float, default=DEFAULT_PING_INTERVAL_SECONDS)
@@ -508,13 +569,36 @@ def main() -> int:
     if args.count is not None:
         args.duration_seconds = None
 
+    try:
+        ping_targets = _build_ping_targets(args)
+    except Exception as e:
+        print(f"Invalid target configuration: {e}")
+        print("Examples:")
+        print("  Edit PING_TARGETS at top of file")
+        print("  Or set .env: MIKROTIK_IP=10.35.0.1 (used by PING_TARGETS['mikrotik'])")
+        print("  Or run single target: python ping_ap_parallel.py --destination 8.8.8.8")
+        return 2
+
+    with lock:
+        print("Targets:")
+        for k, v in ping_targets:
+            print(f"  - {k}: {v}")
+
     results: List[Dict[str, Any]] = []
 
+    # Start all target pings at (roughly) the same time window.
+    scheduled_start = time.monotonic() + 1.0
+
     threads = []
-    for name, ip in AP_LIST.items():
-        t = threading.Thread(target=ping_ap, args=(name, ip, args, results), daemon=True)
-        t.start()
-        threads.append(t)
+    for ap_name, ap_ip in AP_LIST.items():
+        for target_kind, destination in ping_targets:
+            t = threading.Thread(
+                target=ping_target,
+                args=(ap_name, ap_ip, args, target_kind, destination, scheduled_start, results),
+                daemon=True,
+            )
+            t.start()
+            threads.append(t)
 
     for t in threads:
         t.join()
