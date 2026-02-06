@@ -10,8 +10,9 @@ from typing import Any, Dict, List, Optional, Tuple
 import paramiko
 
 PING_TARGETS: Dict[str, str] = {
-    "internet": "8.8.8.8",
+    "tiket": "tiket.com",
     "mikrotik": "10.35.0.1",
+    "sd wan": "10.35.254.253",
 }
 DEFAULT_PING_DURATION_SECONDS = 600
 DEFAULT_PING_INTERVAL_SECONDS = 1
@@ -303,21 +304,21 @@ def _write_results_excel(results: List[Dict[str, Any]], output_path: str) -> Non
     ws.title = "results"
 
     headers = [
-        "timestamp",
-        "elapsed_seconds",
-        "effective_interval_seconds",
-        "note",
         "ap_name",
         "ap_ip",
         "target_kind",
         "destination_address",
-        "interval_seconds",
-        "duration_seconds",
         "sent",
-        "received",
         "loss_percent",
+        "received",
         "avg_rtt_ms",
         "used_command",
+        "timestamp",
+        "elapsed_seconds",
+        "effective_interval_seconds",
+        "note",
+        "interval_seconds",
+        "duration_seconds",
         "exit_status",
         "error",
         "output_snippet",
@@ -332,10 +333,18 @@ def _write_results_excel(results: List[Dict[str, Any]], output_path: str) -> Non
     # Basic column sizing
     for col in range(1, len(headers) + 1):
         ws.column_dimensions[ws.cell(row=1, column=col).column_letter].width = 18
-    ws.column_dimensions["E"].width = 36  # ap_name
-    ws.column_dimensions["N"].width = 50  # used_command
-    ws.column_dimensions["P"].width = 50  # error
-    ws.column_dimensions["Q"].width = 70  # output_snippet
+
+    width_overrides = {
+        "ap_name": 36,
+        "destination_address": 22,
+        "used_command": 50,
+        "error": 50,
+        "output_snippet": 70,
+    }
+    for header, width in width_overrides.items():
+        if header in headers:
+            idx = headers.index(header) + 1
+            ws.column_dimensions[ws.cell(row=1, column=idx).column_letter].width = width
 
     # Summary sheet
     ws2 = wb.create_sheet("summary")
